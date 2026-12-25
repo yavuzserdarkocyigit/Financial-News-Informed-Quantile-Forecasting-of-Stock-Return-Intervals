@@ -15,7 +15,7 @@ import pandas as pd
 import yfinance as yf
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import config as C  # noqa: E402
+import config as C
 
 MARKET = "^GSPC"
 COLUMNS = ["Date", "Adj Close", "Close", "Dividends", "High", "Low", "Open", "Stock Splits", "Volume"]

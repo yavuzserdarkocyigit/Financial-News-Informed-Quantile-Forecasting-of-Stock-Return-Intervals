@@ -27,8 +27,8 @@ from datetime import datetime, timezone
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import config as C  
-from news_features import _as_list, _templated  
+import config as C
+from news_features import _as_list, _templated
 
 MODEL = "ProsusAI/finbert"
 WEIGHTS_REVISION = "refs/pr/29"                      # same weights as main, in safetensors format

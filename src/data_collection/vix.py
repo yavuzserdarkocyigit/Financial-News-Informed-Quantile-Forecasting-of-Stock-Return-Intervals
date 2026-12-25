@@ -14,7 +14,7 @@ import sys
 import pandas as pd
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import config as C  
+import config as C
 FRED_URL = "https://fred.stlouisfed.org/graph/fredgraph.csv?id=VIXCLS"
 
 

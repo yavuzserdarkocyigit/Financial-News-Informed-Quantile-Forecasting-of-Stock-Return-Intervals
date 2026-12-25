@@ -1,76 +1,46 @@
-"""Event-selective width reallocation (Table VII).
+"""Width reallocation across session types.
 
-For every stock, the mean p95 interval width of each arm is computed on non-event and on event sessions,
-averaged over seeds, and the news / no-news ratio is formed. Reported: the mean ratio over stocks and the
-number of stocks whose ratio is below / above one, for raw (RAW) and calibrated (CAL) intervals.
+Test sessions are split into sessions without news, with news but no event, and with an event. Widths and
+coverage of the 95% interval are averaged over seeds and sessions within each stock, then over stocks. The
+ratio is the mean over stocks of each stock's news / no-news width ratio.
 
 Usage:
     python src/widths.py
 """
 import argparse
-import os
 
-import numpy as np
 import pandas as pd
 
-import config as C
-from calibration import calibrate
-from evaluate import load_preds
-from paired_stats import tickers_with
+from sessions import C, add_common_args, load_preds, panel, save_csv
 
-LC, HC, COV = "q025", "q975", 0.95
-
-
-def stock_widths(tk, seeds, preds_dir, news_dir):
-    """Seed-averaged mean widths per (kind, scope, arm) of one stock, or None."""
-    nw = pd.read_parquet(C.news_file(news_dir, tk), columns=["Date", "ev_hi"])
-    ev_map = nw.groupby(pd.to_datetime(nw["Date"]), sort=False)["ev_hi"].max()
-    rows = []
-    for s in seeds:
-        news = load_preds(C.pred_file(preds_dir, tk, C.run_name("news", s)))
-        if news is None or len(news[1]) < 150 or len(news[0]) < 60:
-            continue
-        ev = news[1]["Date"].map(ev_map).fillna(0.0).to_numpy(float) > 0
-        arms = [("news", news)]
-        base = load_preds(C.pred_file(preds_dir, tk, C.run_name("nonews", s)))
-        if base is not None and len(base[1]) == len(news[1]):
-            arms.append(("nonews", base))
-        for arm, (v, t) in arms:
-            rlo, rhi = t[LC].to_numpy(float), t[HC].to_numpy(float)
-            clo, chi = calibrate(v, t, LC, HC, COV)
-            for kind, lo, hi in (("RAW", rlo, rhi), ("CAL", clo, chi)):
-                w = hi - lo
-                for scope, sel in (("non-event", ~ev), ("event", ev)):
-                    rows.append({"seed": s, "arm": arm, "kind": kind, "scope": scope,
-                                 "width": w[sel].mean() if sel.any() else np.nan})
-    return pd.DataFrame(rows).assign(ticker=tk) if rows else None
+TYPES = [("No news", lambda d: ~d["news"]), ("News, no event", lambda d: d["news"] & ~d["event"]),
+         ("Event", lambda d: d["event"])]
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--seeds", default=",".join(map(str, C.SEEDS)))
-    ap.add_argument("--preds-dir", default=C.PREDS_DIR)
-    ap.add_argument("--news-dir", default=C.NEWS_DIR)
-    ap.add_argument("--out-dir", default=C.RESULTS_DIR)
+    add_common_args(ap)
     args = ap.parse_args()
-    seeds = [int(s) for s in args.seeds.split(",")]
-    parts = [stock_widths(tk, seeds, args.preds_dir, args.news_dir)
-             for tk in tickers_with(args.preds_dir, C.run_name("news", seeds[0]))]
-    d = pd.concat([p for p in parts if p is not None], ignore_index=True)
-    w = (d.groupby(["arm", "ticker", "kind", "scope"])["width"].mean().reset_index()        # seed mean
-          .pivot_table(index=["ticker", "kind", "scope"], columns="arm", values="width").reset_index().dropna())
-    w["ratio"] = w["news"] / w["nonews"]
-    os.makedirs(args.out_dir, exist_ok=True)
-    out = os.path.join(args.out_dir, "width_ratios.csv")
-    w.to_csv(out, index=False)
-
-    print(f"\n[widths] news / no-news p95 width ratio per stock, seed-averaged (seeds {seeds})")
-    print(f"{'kind':<5} {'scope':<6} {'mean':>7} {'narrower':>10} {'wider':>10}")
-    for kind in ("CAL", "RAW"):
-        for scope in ("non-event", "event"):
-            r = w[(w["kind"] == kind) & (w["scope"] == scope)]["ratio"]
-            print(f"{kind:<5} {scope:<6} {r.mean():>7.3f} {int((r < 1).sum()):>6}/{len(r):<3} {int((r > 1).sum()):>6}/{len(r):<3}")
-    print(f"\n-> {out}")
+    metrics = [f"p95_{s}_{m}" for s in ("cal", "raw") for m in ("width", "cov")]
+    d = panel(["news", "nonews"], args.seeds, metrics, args.preds_dir, args.news_dir, args.workers)
+    y = pd.concat([load_preds(C.pred_file(args.preds_dir, tk, C.run_name("news", args.seeds[0])))[1][["Date", "y"]]
+                   .assign(ticker=tk) for tk in d["ticker"].unique()])
+    d = d.merge(y, on=["ticker", "Date"]).assign(abs_return=lambda x: x["y"].abs())
+    rows = []
+    for name, sel in TYPES:
+        x = d[sel(d)]
+        s = x.groupby("ticker")[["abs_return"] + [f"{a}|{m}" for a in ("news", "nonews") for m in metrics]].mean()
+        for stage in ("cal", "raw"):
+            wn, wb = s[f"news|p95_{stage}_width"], s[f"nonews|p95_{stage}_width"]
+            rows.append({"stage": stage.upper(), "sessions": name, "share%": 100 * len(x) / len(d),
+                         "abs_return": s["abs_return"].mean(), "width_nonews": wb.mean(), "width_news": wn.mean(),
+                         "ratio": (wn / wb).mean(), "cov_nonews%": 100 * s[f"nonews|p95_{stage}_cov"].mean(),
+                         "cov_news%": 100 * s[f"news|p95_{stage}_cov"].mean(), "stocks": len(s),
+                         "narrower": int((wn < wb).sum()), "wider": int((wn > wb).sum())})
+    T = pd.DataFrame(rows).sort_values("stage", kind="stable")
+    print(f"\n[widths] 95% intervals, seeds {args.seeds}")
+    print(T.to_string(index=False, float_format=lambda v: f"{v:.4f}"))
+    save_csv(T, args.out_dir, "widths.csv")
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-"""Content-placebo news features (Tables S8-S9).
+"""Content-placebo news features.
 
 The 16 content features (sentiment 8, semantic change 3, event content 5) are permuted as one block among
 each stock's own news sessions within the same split, with seed 2026 plus the stock's position in the
@@ -10,8 +10,7 @@ Usage:
     python src/placebo.py
     python src/dataset.py --news-dir artifacts/news_placebo --out artifacts/dataset_placebo.pt
     python src/train.py --data artifacts/dataset_placebo.pt --arm placebo --seed 7      # and 42, 123
-    python src/paired_stats.py --arms placebo,nonews --stages cal                         # Table S9
-    python src/paired_stats.py --arms news,placebo --stages cal                           # Table S9
+    python src/compare.py --tables ladder
 """
 import argparse
 import os

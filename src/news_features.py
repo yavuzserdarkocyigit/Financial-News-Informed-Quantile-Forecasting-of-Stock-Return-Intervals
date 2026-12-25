@@ -99,28 +99,28 @@ def load_finbert(db_path):
     return scores, embs
 
 
-def collect_articles(benzinga_dir, tk):
-    recs = []
+def read_articles(benzinga_dir, tk):
+    """Raw articles of one stock that are firm-specific: not templated and tagged with at most three tickers."""
     for fp in sorted(glob.glob(os.path.join(benzinga_dir, tk.upper(), f"{tk.upper()}_*.jsonl"))):
         with open(fp, encoding="utf-8") as f:
             for ln in f:
-                ln = ln.strip()
-                if not ln:
-                    continue
-                a = json.loads(ln)
-                if _templated(a):
-                    continue
-                tks = _as_list(a.get("tickers"))
-                if len(tks) > MAX_TICKERS:
-                    continue
-                chans = {str(c).lower() for c in _as_list(a.get("channels"))}
-                try:
-                    bid = int(a.get("benzinga_id"))
-                except (TypeError, ValueError):
-                    bid = -1
-                recs.append({"bid": bid, "published": a.get("published"),
-                             "chans": chans, "n_tk": max(len(tks), 1)})
-    return pd.DataFrame(recs)
+                if ln.strip():
+                    a = json.loads(ln)
+                    if not _templated(a) and len(_as_list(a.get("tickers"))) <= MAX_TICKERS:
+                        yield a
+
+
+def article_id(a):
+    try:
+        return int(a.get("benzinga_id"))
+    except (TypeError, ValueError):
+        return -1
+
+
+def collect_articles(benzinga_dir, tk):
+    return pd.DataFrame([{"bid": article_id(a), "published": a.get("published"),
+                          "chans": {str(c).lower() for c in _as_list(a.get("channels"))},
+                          "n_tk": max(len(_as_list(a.get("tickers"))), 1)} for a in read_articles(benzinga_dir, tk)])
 
 
 def assign_sessions(df, td):

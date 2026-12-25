@@ -16,6 +16,14 @@ from config import QUANTILES
 N_SIDE = 3                                   # quantile levels on each side of the median
 
 
+def ordered_quantiles(out):
+    """(B,7) network outputs [median, 3 lower gaps, 3 upper gaps] -> seven non-crossing quantiles."""
+    m = out[:, :1]
+    lo_gap = torch.cumsum(F.softplus(out[:, 1:1 + N_SIDE]), dim=-1)           # inner -> outer
+    hi_gap = torch.cumsum(F.softplus(out[:, 1 + N_SIDE:]), dim=-1)
+    return torch.cat([m - lo_gap.flip(-1), m, m + hi_gap], dim=-1)
+
+
 class QuantileTransformer(nn.Module):
     def __init__(self, n_price, n_news, n_stocks, d_model=96, n_layers=3, n_heads=4,
                  stock_dim=16, dropout=0.10, window=20):
@@ -36,13 +44,7 @@ class QuantileTransformer(nn.Module):
     def forward(self, Xp, Xn, sid):
         z = torch.cat([self.price_stem(Xp), self.news_stem(Xn)], dim=-1)      # (B,W,d)
         z = self.fuse_norm(z) + self.pos + self.stock_proj(self.stock_emb(sid)).unsqueeze(1)
-        out = self.head(self.encoder(z)[:, -1])                               # last session
-        m = out[:, 0]
-        lo_gap = torch.cumsum(F.softplus(out[:, 1:1 + N_SIDE]), dim=-1)       # inner -> outer
-        hi_gap = torch.cumsum(F.softplus(out[:, 1 + N_SIDE:]), dim=-1)
-        lows = m.unsqueeze(-1) - lo_gap.flip(-1)                              # [q01, q025, q05]
-        highs = m.unsqueeze(-1) + hi_gap                                      # [q95, q975, q99]
-        return torch.cat([lows, m.unsqueeze(-1), highs], dim=-1)              # (B,7)
+        return ordered_quantiles(self.head(self.encoder(z)[:, -1]))           # last session
 
 
 def pinball_loss(pred, y):

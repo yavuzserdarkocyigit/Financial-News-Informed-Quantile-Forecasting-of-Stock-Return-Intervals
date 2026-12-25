@@ -5,9 +5,14 @@ session's pre-open values. The target is the session's close-to-close log return
 z-scored per stock with that stock's training-period mean and standard deviation.
 Splits: train <= 2017, validation 2018-2019, test 2020-2025. Windows are stored as float16.
 
+With --open-to-close the target is the open-to-close log return, the forecast is issued after the open, and
+the session's opening gap ln(open / previous close) becomes the 22nd market feature. Sessions without a valid
+opening price (flat price bar or non-positive open) are dropped.
+
 Usage:
     python src/dataset.py --tickers-file data/tickers.txt
-    python src/dataset.py --drop-group SENT --out artifacts/dataset_no_sent.pt     # ablation dataset
+    python src/dataset.py --drop-group SENT --out artifacts/dataset_no-sent.pt     # ablation dataset
+    python src/dataset.py --open-to-close --out artifacts/dataset_oc.pt            # open-to-close target
 """
 import argparse
 import os
@@ -57,7 +62,8 @@ def price_frame(tk, prices_dir, vix, mkt):
     px = px.sort_values("Date").reset_index(drop=True)
     ratio = (px["Adj Close"] / px["Close"]).replace([np.inf, -np.inf], np.nan)
     o, h, l, c = px["Open"] * ratio, px["High"] * ratio, px["Low"] * ratio, px["Adj Close"]
-    d = pd.DataFrame({"Date": px["Date"], "close": c})
+    d = pd.DataFrame({"Date": px["Date"], "open": o, "close": c})
+    d["valid_open"] = (px["Open"] > 0) & (px["High"] > px["Low"])
     ret = np.log(c / c.shift(1))
     d["ret1"] = ret
     d["ret5"] = ret.rolling(5, min_periods=3).sum()
@@ -84,7 +90,7 @@ def price_frame(tk, prices_dir, vix, mkt):
     return d.merge(vix, on="Date", how="left").merge(mkt, on="Date", how="left")
 
 
-def build_ticker(tk, news, prices_dir, vix, mkt, news_features=NEWS_FEATURES):
+def build_ticker(tk, news, prices_dir, vix, mkt, news_features=NEWS_FEATURES, open_to_close=False):
     """Windows of one stock. `news` is that stock's session-level news frame (news_features.py).
     Returns (dict of arrays, None) or (None, reason)."""
     d = price_frame(tk, prices_dir, vix, mkt)
@@ -96,6 +102,8 @@ def build_ticker(tk, news, prices_dir, vix, mkt, news_features=NEWS_FEATURES):
 
     d = d[d["Date"] >= C.START].reset_index(drop=True)
     pre_p = d[PRICE_FEATURES].shift(1)                    # market: through the previous close
+    if open_to_close:                                     # known once the session has opened
+        pre_p = pre_p.assign(open_gap=d["gap"].replace([np.inf, -np.inf], np.nan).fillna(0.0))
     cur_n = d[news_features]                              # news: this session's pre-open features
     d["y"] = np.log(d["close"] / d["close"].shift(1))
     d["price_base"] = d["close"].shift(1)
@@ -118,7 +126,13 @@ def build_ticker(tk, news, prices_dir, vix, mkt, news_features=NEWS_FEATURES):
         return ((X - mu) / sd).astype(np.float32)
 
     Xp, Xn = z(pre_p), z(cur_n)
-    idx = [i for i in range(C.WINDOW - 1, len(d)) if split[i] in ("train", "val", "test")]
+    keep = np.isin(split, ["train", "val", "test"])
+    if open_to_close:
+        with np.errstate(divide="ignore", invalid="ignore"):
+            d["y"] = np.log(d["close"] / d["open"])
+        d["price_base"] = d["open"]
+        keep &= d["valid_open"].to_numpy() & np.isfinite(d["y"].to_numpy())
+    idx = [i for i in range(C.WINDOW - 1, len(d)) if keep[i]]
     Wp = np.stack([Xp[i - C.WINDOW + 1: i + 1] for i in idx]).astype(np.float16)
     Wn = np.stack([Xn[i - C.WINDOW + 1: i + 1] for i in idx]).astype(np.float16)
     return {"Xp": Wp, "Xn": Wn, "y": d["y"].to_numpy(np.float32)[idx],
@@ -135,6 +149,7 @@ def main():
     ap.add_argument("--news-dir", default=C.NEWS_DIR)
     ap.add_argument("--drop-group", default="", choices=[""] + list(GROUPS),
                     help="leave one news feature group out (ablation)")
+    ap.add_argument("--open-to-close", action="store_true", help="open-to-close target, issued after the open")
     ap.add_argument("--out", default=C.DATASET)
     args = ap.parse_args()
     features = [f for f in NEWS_FEATURES if f not in GROUPS.get(args.drop_group, [])]
@@ -148,7 +163,8 @@ def main():
         nf = C.news_file(args.news_dir, tk)
         if not os.path.exists(nf):
             skipped.append((tk, "no news file")); continue
-        b, err = build_ticker(tk, pd.read_parquet(nf), args.prices_dir, vix, mkt, features)
+        b, err = build_ticker(tk, pd.read_parquet(nf), args.prices_dir, vix, mkt, features,
+                              args.open_to_close)
         if b is None:
             skipped.append((tk, err)); continue
         b["stock_id"] = np.full(len(b["y"]), len(kept), dtype=np.int64)
@@ -159,7 +175,7 @@ def main():
     blob = {k: (torch.from_numpy(np.concatenate([p[k] for p in parts]))
                 if k not in ("dates", "split") else np.concatenate([p[k] for p in parts]))
             for k in ["Xp", "Xn", "y", "price", "dates", "split", "stock_id", "sent_signed"]}
-    blob.update({"tickers": kept, "price_features": PRICE_FEATURES,
+    blob.update({"tickers": kept, "price_features": PRICE_FEATURES + ["open_gap"] * args.open_to_close,
                  "news_features": features, "window": C.WINDOW})
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
     torch.save(blob, args.out)
